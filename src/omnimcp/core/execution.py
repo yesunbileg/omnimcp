@@ -13,6 +13,7 @@ from pathlib import Path
 
 import psutil
 
+from .output import MAX_BYTES, OutputBudget
 from .registry import Fault
 from .state import Store
 
@@ -111,71 +112,105 @@ class Context:
                 )
             argv = [shutil.which("pkexec"), *argv]
         process_record = None
-        ref, path = self.store.artifact_path("command-output")
-        if self.job_id:
-            self.progress({"output": ref})
-        with path.open("wb") as output:
-            with self.process_lock:
+        ref, path = self.store.reserve_output("command-output", MAX_BYTES, self.job_id)
+        budget = OutputBudget()
+        capture_failed = threading.Event()
+
+        def drain(stream):
+            # The reader owns the artifact handle so a still-running elevated
+            # process cannot race the main thread closing it.
+            try:
+                with contextlib.ExitStack() as stack:
+                    try:
+                        output = stack.enter_context(path.open("wb", buffering=0))
+                    except OSError:
+                        capture_failed.set()
+                        output = None
+                    # read1 makes incremental output available to the job.
+                    read = stream.read1
+                    while True:
+                        chunk = read(65536)
+                        if not chunk:
+                            break
+                        allowed = budget.take(chunk)
+                        if allowed and output is not None and not capture_failed.is_set():
+                            try:
+                                if output.write(allowed) != len(allowed):
+                                    capture_failed.set()
+                            except OSError:
+                                capture_failed.set()
+            except (OSError, ValueError):
+                capture_failed.set()
+            finally:
+                with contextlib.suppress(OSError, ValueError):
+                    stream.close()
+                self.store.finish_output(ref)
+
+        with self.process_lock:
+            try:
                 self.check()
+                if self.job_id:
+                    self.progress({"output": ref})
                 proc = subprocess.Popen(
                     argv,
                     cwd=str(Path(cwd).expanduser()) if cwd else None,
                     stdin=subprocess.DEVNULL,
-                    stdout=output,
+                    stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     start_new_session=True,
                     env={**os.environ, "SYSTEMD_PAGER": "cat", "PAGER": "cat"},
                 )
-                try:
-                    birth = psutil.Process(proc.pid).create_time()
-                except psutil.NoSuchProcess:
-                    birth = None
-                if birth is not None:
-                    self.process_identity = (proc.pid, proc.pid, birth)
-                    if self.cancelled.is_set():
-
-                        def terminate_late():
-                            self.termination = self.store.stop_process_group(
-                                proc.pid, proc.pid, birth
-                            )
-
-                        threading.Thread(target=terminate_late, daemon=True).start()
-            if birth is not None:
-                try:
-                    process_record = self.store.track_process(
-                        self.job_id, proc.pid, proc.pid, birth
-                    )
-                except BaseException:
-                    self.store.stop_process_group(proc.pid, proc.pid, birth)
-                    raise
-            started = time.monotonic()
-            stopped = ""
-            signal_denied = False
+            except BaseException:
+                self.store.finish_output(ref, discard=True)
+                raise
+            reader = threading.Thread(target=drain, args=(proc.stdout,), daemon=True)
+            reader.start()
             try:
-                while proc.poll() is None:
-                    if self.cancelled.wait(0.03):
-                        stopped = "cancelled"
-                        break
-                    if time.monotonic() - started > timeout or time.monotonic() >= self.deadline:
-                        stopped = "auth_timeout" if admin else "timeout"
-                        break
-            finally:
-                if (
-                    stopped or self.cancelled.is_set() or proc.poll() is None
-                ) and birth is not None:
-                    termination = self.store.stop_process_group(proc.pid, proc.pid, birth)
-                    self.termination = termination
-                    signal_denied = termination["status"] not in {
-                        "stopped",
-                        "already_exited",
-                    }
-                    if not signal_denied:
-                        with contextlib.suppress(subprocess.TimeoutExpired):
-                            proc.wait(timeout=1)
-                elif proc.poll() is None:
-                    signal_denied = True
-                if proc.poll() is not None and not signal_denied and process_record:
-                    self.store.untrack_process(process_record)
+                birth = psutil.Process(proc.pid).create_time()
+            except psutil.NoSuchProcess:
+                birth = None
+            if birth is not None:
+                self.process_identity = (proc.pid, proc.pid, birth)
+                if self.cancelled.is_set():
+
+                    def terminate_late():
+                        self.termination = self.store.stop_process_group(proc.pid, proc.pid, birth)
+
+                    threading.Thread(target=terminate_late, daemon=True).start()
+        if birth is not None:
+            try:
+                process_record = self.store.track_process(self.job_id, proc.pid, proc.pid, birth)
+            except BaseException:
+                self.store.stop_process_group(proc.pid, proc.pid, birth)
+                raise
+        started = time.monotonic()
+        stopped = ""
+        signal_denied = False
+        try:
+            while proc.poll() is None:
+                if self.cancelled.wait(0.03):
+                    stopped = "cancelled"
+                    break
+                if time.monotonic() - started > timeout or time.monotonic() >= self.deadline:
+                    stopped = "auth_timeout" if admin else "timeout"
+                    break
+        finally:
+            if (stopped or self.cancelled.is_set() or proc.poll() is None) and birth is not None:
+                termination = self.store.stop_process_group(proc.pid, proc.pid, birth)
+                self.termination = termination
+                signal_denied = termination["status"] not in {
+                    "stopped",
+                    "already_exited",
+                }
+                if not signal_denied:
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        proc.wait(timeout=1)
+            elif proc.poll() is None:
+                signal_denied = True
+            if proc.poll() is not None and not signal_denied and process_record:
+                self.store.untrack_process(process_record)
+        reader.join(timeout=1 if signal_denied else 2)
+        truncated = budget.truncated or reader.is_alive() or capture_failed.is_set()
         if signal_denied:
             # Keep the process record until every verified group member has exited.
             if admin:
@@ -186,20 +221,25 @@ class Context:
                 "process_ref": process_record,
                 "still_running": True,
                 "output": ref,
+                "truncated": truncated,
                 "message": "Process termination could not be confirmed; inspect actual state. "
                 "No retry or additional authentication prompt was issued.",
             }
+        retained = self.store.read(ref)
         result = {
             "status": "ok" if proc.returncode in accepted else "failed",
             "exit_code": proc.returncode,
             "output": ref,
-            "text": self.store.read(ref)["data"],
-            "bytes": path.stat().st_size,
+            "text": retained["data"],
+            "bytes": retained["size"],
+            "truncated": truncated,
         }
         if stopped:
             result["status"] = stopped
         elif admin and proc.returncode in (126, 127):
             result["status"] = "auth_cancelled" if proc.returncode == 126 else "permission_required"
+        elif capture_failed.is_set() and result["status"] == "ok":
+            result.update(status="backend_error", message="Could not retain command output.")
         if admin and result["status"] in {"auth_cancelled", "auth_timeout", "cancelled"}:
             self.store.auth_block(key, result["status"])
         return result

@@ -218,3 +218,30 @@ def test_base_database_job_and_artifact_survive_additive_migration(tmp_path):
         assert {"pid", "pgid", "create_time"} <= columns
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("status", ["failed", "interrupted"])
+def test_recovery_retries_retained_identity_for_terminal_job(tmp_path, monkeypatch, status):
+    store = Store(tmp_path / "state")
+    try:
+        identity = (1234, 1234, 12.5)
+        job = store.create_job("command.exec")
+        store.update_job(job, status, {"status": "timeout_pending"})
+        store.track_process(job, *identity)
+        attempts = []
+        results = iter(["termination_denied", "stopped"])
+
+        def stop_process_group(*saved):
+            attempts.append(saved)
+            return {"status": next(results), "killed": 0}
+
+        monkeypatch.setattr(store, "stop_process_group", stop_process_group)
+        store.recover_processes()
+        assert attempts == [identity]
+        assert store.job(job)["pid"] == identity[0]
+        store.recover_processes()
+        assert attempts == [identity, identity]
+        assert store.job(job)["pid"] is None
+        assert store.job(job)["status"] == status
+    finally:
+        store.close()

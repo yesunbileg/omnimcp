@@ -7,6 +7,7 @@ def build_registry():
     from . import (
         admin,
         apps,
+        chatgpt,
         codex,
         desktop,
         files,
@@ -25,5 +26,6 @@ def build_registry():
     from .browser import register
 
     register(registry)
+    chatgpt.register(registry)
     recipes.register(registry)
     return registry

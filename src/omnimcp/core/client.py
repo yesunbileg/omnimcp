@@ -6,7 +6,8 @@ import json
 import os
 import socket
 import stat
-from pathlib import Path
+
+from omnimcp.config import socket_path as socket_path
 
 from .registry import Fault
 from .state import encode
@@ -14,15 +15,7 @@ from .state import encode
 MAX_REQUEST = 1024 * 1024
 
 
-def socket_path() -> Path:
-    if os.environ.get("OMNIMCP_SOCKET"):
-        return Path(os.environ["OMNIMCP_SOCKET"])
-    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
-    return runtime / "omnimcp-core" / "worker.sock"
-
-
 def rpc(request: dict, timeout: float = 125):
-    path = socket_path()
     raw = encode(request).encode() + b"\n"
     if len(raw) > MAX_REQUEST:
         return {
@@ -32,6 +25,7 @@ def rpc(request: dict, timeout: float = 125):
     stage = "connect"
     sent = False
     try:
+        path = socket_path()
         info = path.stat()
         if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
             raise Fault(

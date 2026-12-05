@@ -270,7 +270,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     # the owner subcommands that take no flags of their own; journal, replay
     # and skill own their argv and are routed before this parser sees them
-    sub.add_parser("doctor", help="diagnose the environment")
+    doctor = sub.add_parser("doctor", help="diagnose the environment")
+    doctor.add_argument("--quick", action="store_true", help="use a recent health snapshot")
     sub.add_parser("stop", help="emergency stop of a running server")
     sub.add_parser("serve", help="run the MCP stdio server (same as no arguments)")
     return p
@@ -748,7 +749,7 @@ def main(argv: list[str]) -> int:
         from omnimcp import cli
 
         if verb == "doctor":
-            return cli.doctor()
+            return cli.doctor_quick() if ns.quick else cli.doctor()
         return cli.stop()
     try:
         kwargs, opts = normalize(verb, ns)

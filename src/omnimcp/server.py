@@ -1986,6 +1986,17 @@ def launch(
     ambiguous even when the app opened successfully.
     Returns the new window's address/class/title/workspace, or a timeout
     note."""
+    return _launch(command, workspace, wait_s, background)
+
+
+def _launch(
+    command: str,
+    workspace: str = "",
+    wait_s: float = 8.0,
+    background: bool | None = None,
+    *,
+    match: Callable[[dict[str, Any]], bool] | None = None,
+) -> dict[str, Any] | str:
     safety.touch("launch")
     _check_launch_allowed(command)
     wait_s = min(max(wait_s, 1.0), 30.0)
@@ -2048,7 +2059,7 @@ def launch(
         class_match = _launched_app_class(command)
 
         def accept(win: dict[str, Any]) -> bool:
-            if on_workspace(win) and class_match(win):
+            if on_workspace(win) and class_match(win) and (match is None or match(win)):
                 return True
             if (class_match(win) or on_workspace(win)) and not any(
                 item.get("address") == win.get("address") for item in ambiguous
@@ -2060,9 +2071,9 @@ def launch(
         # and test doubles while allowing unresolved matching events through.
         accept._tentative = class_match  # type: ignore[attr-defined]
     else:
-        accept = None
+        accept = match
     win = _launch_and_wait(rule + command, wait_s, accept)
-    if win is not None and rule and not accept(win):
+    if win is not None and accept is not None and not accept(win):
         # Recheck the resolved client record, not just the earlier event: its
         # class or workspace can change between openwindow and client lookup.
         win = None
@@ -2815,7 +2826,18 @@ def __getattr__(name: str) -> Any:
 
 
 def main() -> None:
-    if os.environ.get("OMNIMCP_PROFILE", "legacy") == "compact":
+    from omnimcp.config import profile
+
+    try:
+        selected = profile()
+    except (OSError, ValueError) as exc:
+        sys.exit(f"OmniMCP: {exc}")
+    if selected == "gateway":
+        from omnimcp.gateway import main as gateway_main
+
+        gateway_main()
+        return
+    if selected == "compact":
         from omnimcp.compact import main as compact_main
 
         compact_main()

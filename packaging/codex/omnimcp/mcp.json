@@ -4,7 +4,9 @@
     "omnimcp": {
       "type": "stdio",
       "command": "./bin/OmniMCP",
-      "env": {}
+      "env": {
+        "OMNIMCP_PROFILE": "legacy"
+      }
     }
   }
 }

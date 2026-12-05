@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import http.server
 import json
+import os
 import re
 import shutil
 import stat
@@ -27,25 +28,39 @@ from mcp.client.stdio import stdio_client
 
 async def main(args):
     checks = {}
+    env = {key: val for key, val in os.environ.items() if key.startswith(("OMNIMCP_", "XDG_"))}
     async with (
         stdio_client(
-            StdioServerParameters(command=args.command, args=["--profile", "compact"])
+            StdioServerParameters(command=args.command, args=["--profile", args.profile], env=env)
         ) as (read, write),
         ClientSession(read, write) as session,
     ):
         await session.initialize()
 
         async def call(tool, **kwargs):
-            result = await session.call_tool(tool, kwargs)
+            if args.profile == "gateway":
+                result = await session.call_tool("execute_script", {"op": tool, **kwargs})
+            else:
+                result = await session.call_tool(tool, kwargs)
             assert not result.isError, result
             assert len(result.content) == 1 and result.structuredContent is None
             return json.loads(result.content[0].text)
 
         async def act(action, params):
-            return await call("act", action=action, params=params, background=False)
+            if args.profile == "compact":
+                return await call("act", action=action, params=params, background=False)
+            job = await call("act", action=action, params=params, wait_s=10)
+            deadline = time.monotonic() + 60
+            while job["status"] in {"queued", "running"} and time.monotonic() < deadline:
+                await asyncio.sleep(0.1)
+                job = await call("job", job_id=job.get("id") or job["job_id"])
+            return job.get("result") or job
 
         tools = await session.list_tools()
-        assert len(tools.tools) == 7
+        if args.profile == "gateway":
+            assert [tool.name for tool in tools.tools] == ["discover_tools", "execute_script"]
+        else:
+            assert len(tools.tools) == 7
         checks["mcp_tools"] = len(tools.tools)
         measure = await call("observe", action="system.snapshot", fields=["memory", "load"])
         assert measure["memory"]["total"] > 0
@@ -162,7 +177,7 @@ async def main(args):
             assert result["status"] == "ok", result
             snapshot = await call("observe", action="browser.snapshot")
             assert snapshot["status"] == "ok", snapshot
-            assert "OmniMCP Fixture" in json.dumps(snapshot), snapshot
+            assert "omnimcp Fixture" in json.dumps(snapshot), snapshot
             checks["browser_navigation_snapshot"] = "passed"
             text = "\n".join(c.get("text", "") for c in snapshot["content"])
             field = re.search(r'textbox "Name" \[ref=([^\]]+)\]', text)
@@ -188,7 +203,7 @@ async def main(args):
 
 @contextlib.contextmanager
 def fixture_server():
-    page = b"""<!doctype html><title>OmniMCP Fixture</title>
+    page = b"""<!doctype html><title>omnimcp Fixture</title>
     <label>Name <input id='name'></label>
     <button onclick="document.getElementById('result').textContent=
     'Saved '+document.getElementById('name').value">Save</button>
@@ -217,7 +232,8 @@ def fixture_server():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--command", default=str(Path.home() / ".local/bin/OmniMCP"))
+    parser.add_argument("--command", default=str(Path.home() / ".local/bin/omnimcp"))
+    parser.add_argument("--profile", choices=["compact", "gateway"], default="compact")
     parser.add_argument("--desktop", action="store_true")
     parser.add_argument("--browser", action="store_true")
     parser.add_argument("--browser-url", default="")

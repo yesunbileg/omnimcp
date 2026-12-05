@@ -1,6 +1,6 @@
 {
   "name": "omnimcp",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Local OmniMCP tools and desktop workflow for Codex.",
   "license": "MIT",
   "interface": {

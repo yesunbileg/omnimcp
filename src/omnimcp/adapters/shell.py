@@ -38,7 +38,11 @@ def dnd(ctx, enabled: bool) -> dict:
     if result["status"] != "ok":
         return result
     check = ctx.run(["caelestia", "shell", "notifs", "isDndEnabled"])
-    verified = check["status"] == "ok" and check["text"].strip().lower() == str(enabled).lower()
+    verified = (
+        check["status"] == "ok"
+        and not check.get("truncated")
+        and check["text"].strip().lower() == str(enabled).lower()
+    )
     return {
         "status": "ok" if verified else "verification_failed",
         "verified": verified,
@@ -55,7 +59,7 @@ def theme(ctx, name: str, mode: Literal["dark", "light"] = "dark") -> dict:
     if result["status"] != "ok":
         return result
     after = ctx.run(["caelestia", "scheme", "get", "-n"])
-    good = after["status"] == "ok" and after["text"].strip() == name
+    good = after["status"] == "ok" and not after.get("truncated") and after["text"].strip() == name
     return {
         "status": "ok" if good else "verification_failed",
         "verified": good,
@@ -72,7 +76,12 @@ def brightness(ctx, percent: int) -> dict:
     if result["status"] != "ok":
         return result
     check = ctx.run(["caelestia", "shell", "brightness", "get"])
-    return {"status": "ok" if check["status"] == "ok" else "verification_failed", "state": check}
+    return {
+        "status": "ok"
+        if check["status"] == "ok" and not check.get("truncated")
+        else "verification_failed",
+        "state": check,
+    }
 
 
 def power(ctx, operation: Literal["suspend", "hibernate", "poweroff", "reboot"]) -> dict:

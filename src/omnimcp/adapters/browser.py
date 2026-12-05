@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
-import json
 import os
 import queue
 import shutil
@@ -12,57 +11,54 @@ import threading
 from pathlib import Path
 from typing import Literal
 
+from omnimcp.config import browser_command
 from omnimcp.core.registry import Fault
 
 
 class Browser:
     def __init__(self):
-        self.requests = queue.Queue()
+        self.requests = None
         self.thread = None
         self.lock = threading.Lock()
 
     def configuration(self):
-        configured = os.environ.get("OMNIMCP_BROWSER_COMMAND")
-        if not configured:
-            config = (
-                Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
-                / "omnimcp/browser.json"
-            )
-            if config.exists():
-                configured = json.dumps(json.loads(config.read_text())["command"])
-        if configured:
-            command = json.loads(configured)
-            if (
-                not isinstance(command, list)
-                or not command
-                or not all(isinstance(a, str) for a in command)
-            ):
-                raise ValueError("OMNIMCP_BROWSER_COMMAND must be a JSON argv list.")
-            # External profile/CDP attachment is an explicit user configuration, never guessed.
-            return command
-        executable = shutil.which("playwright-mcp")
-        if not executable:
-            return None
-        root = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state")))
-        return [executable, "--user-data-dir", str(root / "omnimcp/browser-profile")]
+        return browser_command()
 
     def availability(self):
         try:
             cmd = self.configuration()
-        except (ValueError, TypeError) as exc:
+        except (ValueError, OSError) as exc:
             return {"status": "unsupported", "reason": str(exc)}
         if not cmd or not shutil.which(cmd[0]):
             return {
                 "status": "missing_dependency",
                 "dependencies": ["playwright-mcp"],
-                "reason": "Configure OMNIMCP_BROWSER_COMMAND as JSON argv.",
+                "reason": "Configure browser.command or OMNIMCP_BROWSER_COMMAND as argv.",
             }
+        browser = None
+        for index, arg in enumerate(cmd[1:], start=1):
+            if arg == "--":
+                break
+            if arg.startswith("--executable-path="):
+                browser = arg.split("=", 1)[1]
+            elif arg == "--executable-path":
+                browser = cmd[index + 1] if index + 1 < len(cmd) else ""
+        if browser is not None:
+            if not browser or browser.startswith("--"):
+                return {"status": "unsupported", "reason": "--executable-path needs a path."}
+            if not Path(browser).is_file() or not os.access(browser, os.X_OK):
+                return {
+                    "status": "missing_dependency",
+                    "dependencies": [browser],
+                    "reason": "The configured browser executable is missing or not executable.",
+                }
         return {"status": "available"}
 
     def call(self, tool, args, timeout=60):
         with self.lock:
             if self.thread is None or not self.thread.is_alive():
-                self.thread = threading.Thread(target=self.run, daemon=True)
+                self.requests = queue.Queue()
+                self.thread = threading.Thread(target=self.run, args=(self.requests,), daemon=True)
                 self.thread.start()
             future = concurrent.futures.Future()
             self.requests.put((tool, args, future))
@@ -74,21 +70,32 @@ class Browser:
                 "timeout", "Browser backend did not respond; inspect state before retrying."
             ) from exc
 
-    def run(self):
+    def run(self, requests):
+        active = []
         try:
-            asyncio.run(self.serve())
-        except Exception as exc:
-            while True:
-                try:
-                    item = self.requests.get_nowait()
-                except queue.Empty:
-                    break
-                if item is not None and not item[2].done():
-                    item[2].set_exception(Fault("backend_error", f"Browser backend stopped: {exc}"))
+            asyncio.run(self.serve(requests, active))
+        except (Exception, asyncio.CancelledError) as exc:
+            error = Fault("backend_error", f"Browser backend stopped: {exc}")
+        else:
+            error = Fault("backend_error", "Browser backend stopped.")
+        finally:
+            with self.lock:
+                self.thread = None
+        for future in active:
+            future.set_exception(error)
+        while True:
+            try:
+                item = requests.get_nowait()
+            except queue.Empty:
+                break
+            if item is not None and item[2].set_running_or_notify_cancel():
+                item[2].set_exception(error)
 
-    async def serve(self):
+    async def serve(self, requests, active):
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client
+        from mcp.shared.exceptions import McpError
+        from mcp.types import CONNECTION_CLOSED
 
         cmd = self.configuration()
         async with (
@@ -101,12 +108,16 @@ class Browser:
             await session.initialize()
             schemas = {tool.name: tool.inputSchema for tool in (await session.list_tools()).tools}
             while True:
-                item = await asyncio.to_thread(self.requests.get)
+                try:
+                    item = await asyncio.to_thread(requests.get, True, 0.1)
+                except queue.Empty:
+                    continue
                 if item is None:
                     return
                 tool, args, future = item
-                if future.cancelled():
+                if not future.set_running_or_notify_cancel():
                     continue
+                active.append(future)
                 try:
                     if tool not in schemas:
                         raise Fault("unsupported", f"Browser backend lacks {tool}.")
@@ -118,16 +129,22 @@ class Browser:
                             block.model_dump(exclude_none=True) for block in result.content
                         ],
                     }
-                    if not future.done():
-                        future.set_result(value)
-                except Exception as exc:
-                    if not future.done():
-                        future.set_exception(Fault("backend_error", str(exc)))
+                    future.set_result(value)
+                except McpError as exc:
+                    if exc.error.code == CONNECTION_CLOSED:
+                        raise
+                    future.set_exception(Fault("backend_error", str(exc)))
+                except Fault as exc:
+                    future.set_exception(exc)
+                active.clear()
 
     def close(self):
-        if self.thread and self.thread.is_alive():
-            self.requests.put(None)
-            self.thread.join(timeout=3)
+        with self.lock:
+            thread = self.thread
+            if thread is not None:
+                self.requests.put(None)
+        if thread is not None:
+            thread.join(timeout=3)
 
 
 def adapt_arguments(schema, args):

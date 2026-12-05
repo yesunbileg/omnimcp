@@ -5,6 +5,8 @@ import os
 import stat
 from pathlib import Path
 
+from omnimcp.core.output import complete_json
+
 HELPER = Path("/usr/local/libexec/omnimcp-file-helper")
 POLICY = Path("/etc/omnimcp/allowed-configs.json")
 
@@ -66,7 +68,7 @@ def update(ctx, path: str, expected_revision: str, text: str = "", restore: str 
         )
         if result["status"] != "ok":
             return result
-        receipt = json.loads(result["text"])
+        receipt = complete_json(ctx, result, what="root helper receipt")
         if receipt.get("verified"):
             receipt["undo"] = {
                 "action": "config.admin_update",

@@ -12,6 +12,7 @@ from typing import Literal
 import psutil
 
 from omnimcp.core.execution import require_ok
+from omnimcp.core.output import complete_json, complete_output
 from omnimcp.core.registry import Fault
 
 
@@ -76,7 +77,7 @@ def services(
     result = require_ok(
         ctx.run([*base(scope), "list-units", "--all", "--output=json", f"--type={kind}"])
     )
-    return json.loads(ctx.store.path(result["output"]).read_bytes())
+    return complete_json(ctx, result, what="systemd unit list")
 
 
 def status(ctx, unit: str, scope: Literal["user", "system"] = "user") -> dict:
@@ -164,7 +165,7 @@ def logs(
     if cursor:
         argv += ["--after-cursor", cursor]
     result = require_ok(ctx.run(argv))
-    data = ctx.store.path(result["output"]).read_text(errors="replace")
+    data = complete_output(ctx, result, what="journal output").decode("utf-8", "replace")
     records = [json.loads(line) for line in data.splitlines() if line.startswith("{")]
     return {
         "status": "ok",

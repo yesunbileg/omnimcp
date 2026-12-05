@@ -6,6 +6,7 @@ import json
 import shutil
 from pathlib import Path
 
+from omnimcp.core.output import MAX_BYTES, MAX_LINES
 from omnimcp.core.registry import Fault
 
 
@@ -63,14 +64,21 @@ def run(
         argv.append("--auto")
     argv.extend(["--", prompt])
     result = ctx.run(argv, cwd=str(directory.resolve()), timeout=timeout_s)
+    if result.get("truncated"):
+        result.pop("text", None)
+        if result["status"] in {"ok", "failed"}:
+            result.update(
+                status="output_limit",
+                message=(
+                    f"OpenCode JSON event stream exceeded {MAX_BYTES} bytes or {MAX_LINES} lines."
+                ),
+            )
+        return result
     # Read the full retained stream, not ctx.run's bounded preview. Do not include
     # reasoning/tool arguments in the answer returned to the parent agent.
-    answer_ref, answer_path = ctx.store.artifact_path("opencode-answer")
+    fragments = []
     errors = []
-    with (
-        ctx.store.path(result["output"]).open(encoding="utf-8", errors="replace") as stream,
-        answer_path.open("w", encoding="utf-8") as answer,
-    ):
+    with ctx.store.path(result["output"]).open(encoding="utf-8", errors="replace") as stream:
         for line in stream:
             try:
                 event = json.loads(line)
@@ -85,17 +93,19 @@ def run(
             if event.get("type") == "text" and isinstance(part, dict):
                 text = part.get("text")
                 if isinstance(text, str):
-                    answer.write(text)
+                    fragments.append(text)
             if event.get("type") == "error":
                 errors.append(event.get("error", event))
                 errors = errors[-5:]
+    answer = "".join(fragments).encode("utf-8", "replace")
+    answer_ref = ctx.store.put_output(answer, "opencode-answer", ctx.job_id)
     result.pop("text", None)
     result.update(
         session_id=session_id,
         cwd=str(directory.resolve()),
-        answer=ctx.store.read(answer_ref)["data"],
+        answer=answer[:8192].decode("utf-8", "replace"),
         answer_artifact=answer_ref,
-        answer_bytes=answer_path.stat().st_size,
+        answer_bytes=len(answer),
     )
     if errors:
         result["errors"] = errors

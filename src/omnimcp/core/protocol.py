@@ -8,7 +8,13 @@ from .registry import Fault
 
 COMMON = {"readonly": (bool, False)}
 SPECS = {
-    "discover": {"query": (str, ""), "action": (str, ""), "offset": (int, 0), "limit": (int, 30)},
+    "discover": {
+        "query": (str, ""),
+        "action": (str, ""),
+        "offset": (int, 0),
+        "limit": (int, 30),
+        "exact": (bool, False),
+    },
     "observe": {
         "action": (str, ...),
         "params": (dict[str, Any], {}),
@@ -22,9 +28,20 @@ SPECS = {
         "params": (dict[str, Any], {}),
         "background": (bool, True),
         "auth_retry": (bool, False),
+        "dryrun": (bool, False),
     },
-    "workflow": {"steps": (list[dict[str, Any]], ...), "timeout_s": (float, 3600)},
-    "job": {"job_id": (str, ""), "cancel": (bool, False), "offset": (int, 0), "limit": (int, 30)},
+    "workflow": {
+        "steps": (list[dict[str, Any]], ...),
+        "timeout_s": (float, 3600),
+        "dryrun": (bool, False),
+    },
+    "job": {
+        "job_id": (str, ""),
+        "cancel": (bool, False),
+        "offset": (int, 0),
+        "limit": (int, 30),
+        "dryrun": (bool, False),
+    },
     "events": {"since": (int, 0), "limit": (int, 50), "kind": (str, "")},
     "artifact": {
         "ref": (str, ...),

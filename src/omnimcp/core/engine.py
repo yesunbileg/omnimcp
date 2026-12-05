@@ -17,7 +17,7 @@ from typing_extensions import is_typeddict
 from .execution import Context, flag
 from .protocol import validate
 from .registry import Fault, Registry
-from .state import Store
+from .state import Store, workflow_interruption
 
 TERMINAL = {"succeeded", "failed", "cancelled", "interrupted"}
 
@@ -354,7 +354,11 @@ class Engine:
                     self.contexts.pop(ref, None)
                     self.futures.pop(ref, None)
         for ref, _ in jobs:
-            self.store.update_job(ref, "cancelled", {"status": "cancelled"})
+            job = self.store.job(ref)
+            result = {"status": "cancelled"}
+            if job["action"] == "workflow":
+                result.update(workflow_interruption(job["progress"]))
+            self.store.update_job(ref, "cancelled", result)
         all_contexts = [ctx for _, ctx in jobs] + foreground
         for ref, ctx in jobs:
             row = self.store.job(ref)
@@ -400,7 +404,7 @@ class Engine:
             "threads_still_busy": busy,
         }
 
-    def execute(self, name: str, params: dict, ctx: Context, readonly=False):
+    def execute(self, name: str, params: dict, ctx: Context, readonly=False, dryrun=False):
         action = self.registry.get(name)
         args = action.validate(params)
         if (self.readonly or readonly) and not action.readonly:
@@ -408,7 +412,7 @@ class Engine:
         available = action.availability()
         if available["status"] != "available":
             raise Fault(available["status"], "Capability is unavailable.", availability=available)
-        if self.dryrun and not action.readonly:
+        if (self.dryrun or dryrun) and not action.readonly:
             return {"status": "dry_run", "action": name, "delivered": False}
         keys = action.resources(args) if callable(action.resources) else action.resources
         if action.privilege != "user":
@@ -423,7 +427,8 @@ class Engine:
             ctx.check()
             started = time.monotonic()
             try:
-                result = action.handler(ctx, **args)
+                with self.store.hold_outputs():
+                    result = action.handler(ctx, **args)
                 self.store.event(
                     "action",
                     {
@@ -477,9 +482,9 @@ class Engine:
                     if stopping:
                         self.store.update_job(ref, "interrupted", {"status": "interrupted"})
                     elif not ctx.cancelled.is_set():
-                        self.store.update_job(ref, state, self.store.bound(result))
+                        self.store.update_job(ref, state, self.store.bound(result, ref))
                     elif self.store.job(ref)["status"] != "cancelled":
-                        self.store.update_job(ref, "cancelled", self.store.bound(result))
+                        self.store.update_job(ref, "cancelled", self.store.bound(result, ref))
                 finally:
                     with self.lifecycle_lock:
                         self.contexts.pop(ref, None)
@@ -574,56 +579,75 @@ class Engine:
                     allowed = previous | ({step["id"]} if key == "assert" else set())
                     check_refs(step[key]["equals"], allowed)
 
-    def workflow(self, ctx: Context, steps: list[dict], timeout_s: float):
+    def workflow(self, ctx: Context, steps: list[dict], timeout_s: float, dryrun=False):
         self.validate_workflow(steps)
         results = {}
+        completed = []
         started = time.monotonic()
         ctx.deadline = min(ctx.deadline, started + timeout_s)
         for step in steps:
-            ctx.check()
-            if time.monotonic() - started >= timeout_s:
-                return {"status": "timeout", "steps": results}
-            condition = step.get("when")
-            if condition and lookup(results, condition["path"]) != resolve(
-                condition["equals"], results
-            ):
-                results[step["id"]] = {"status": "skipped"}
-                continue
-            ctx.progress({"step": step["id"], "completed": len(results), "total": len(steps)})
-            wait = step.get("wait", {})
-            deadline = min(started + timeout_s, time.monotonic() + wait.get("timeout_s", 30))
-            attempts = 0
-            while True:
-                try:
-                    result = self.execute(
-                        step["action"], resolve(step.get("params", {}), results), ctx
-                    )
-                except Fault as exc:
-                    result = exc.result()
-                status = result.get("status", "ok") if isinstance(result, dict) else "ok"
-                # Auth cancellation, permission refusals and stale data are never auto-retried.
-                if status in {"backend_error", "failed", "timeout"} and attempts < step.get(
-                    "retry", 0
+            step_id = step["id"]
+            ctx.progress(
+                {
+                    "step": step_id,
+                    "completed": len(results),
+                    "total": len(steps),
+                    "completed_steps": completed,
+                }
+            )
+            try:
+                ctx.check()
+                condition = step.get("when")
+                if condition and lookup(results, condition["path"]) != resolve(
+                    condition["equals"], results
                 ):
-                    attempts += 1
-                    ctx.sleep(0.2)
+                    results[step_id] = {"status": "skipped"}
                     continue
-                if status != "ok":
-                    results[step["id"]] = result
-                    return {"status": status, "stopped_at": step["id"], "steps": results}
-                if not wait or lookup(result, wait["path"]) == resolve(wait["equals"], results):
-                    break
-                if time.monotonic() >= deadline:
-                    results[step["id"]] = result
-                    return {"status": "timeout", "stopped_at": step["id"], "steps": results}
-                ctx.sleep(wait.get("interval_s", 0.2))
-            results[step["id"]] = result
-            assertion = step.get("assert")
-            if assertion and lookup(result, assertion["path"]) != resolve(
-                assertion["equals"], results
-            ):
-                return {"status": "verification_failed", "stopped_at": step["id"], "steps": results}
+                status, result = self._workflow_step(ctx, step, results, dryrun)
+                results[step_id] = result
+                if status == "ok":
+                    completed.append(step_id)
+                    assertion = step.get("assert")
+                    if assertion and lookup(result, assertion["path"]) != resolve(
+                        assertion["equals"], results
+                    ):
+                        status = "verification_failed"
+            except Fault as exc:
+                status = exc.code
+                results.setdefault(step_id, exc.result())
+            if status != "ok":
+                return {
+                    "status": status,
+                    "stopped_at": step_id,
+                    "completed_steps": completed,
+                    "steps": results,
+                }
         return {"status": "ok", "steps": results}
+
+    def _workflow_step(self, ctx, step, results, dryrun):
+        wait = step.get("wait", {})
+        deadline = min(ctx.deadline, time.monotonic() + wait.get("timeout_s", 30))
+        attempts = 0
+        while True:
+            try:
+                result = self.execute(
+                    step["action"], resolve(step.get("params", {}), results), ctx, dryrun=dryrun
+                )
+            except Fault as exc:
+                result = exc.result()
+            status = result.get("status", "ok") if isinstance(result, dict) else "ok"
+            # Auth cancellation, permission refusals and stale data are never auto-retried.
+            if status in {"backend_error", "failed", "timeout"} and attempts < step.get("retry", 0):
+                attempts += 1
+                ctx.sleep(0.2)
+                continue
+            if status != "ok" or not wait:
+                return status, result
+            if lookup(result, wait["path"]) == resolve(wait["equals"], results):
+                return status, result
+            if time.monotonic() >= deadline:
+                return "timeout", result
+            ctx.sleep(wait.get("interval_s", 0.2))
 
     def request(self, request: dict):
         """Worker RPC envelope. All failures are typed, bounded results."""
@@ -648,9 +672,12 @@ class Engine:
         op = req["op"]
         readonly = self.readonly or req.get("readonly", False)
         if op == "discover":
+            query, action = req["query"], req["action"]
+            if req["exact"] and not action and query.strip() in self.registry.actions:
+                action = query.strip()
             return self.registry.discover(
-                req.get("query", ""),
-                req.get("action", ""),
+                query,
+                action,
                 page(req, "offset", 0, 0, 10**9),
                 page(req, "limit", 30, 1, 100),
                 readonly,
@@ -668,10 +695,11 @@ class Engine:
                 raise Fault("permission_required", "observe only accepts read-only capabilities.")
             if readonly and not action.readonly:
                 raise Fault("permission_required", "This request is read-only.")
+            dryrun = req.get("dryrun", False)
             if op == "act" and req.get("background", True):
                 return self.submit(
                     name,
-                    lambda ctx: self.execute(name, params, ctx, readonly),
+                    lambda ctx: self.execute(name, params, ctx, readonly, dryrun),
                     auth_retry=req.get("auth_retry", False),
                 )
             ctx = Context(self.store, engine=self, auth_retry=req.get("auth_retry", False))
@@ -680,7 +708,7 @@ class Engine:
                     raise Fault("worker_unavailable", "Worker is stopping.")
                 self.foreground[id(ctx)] = ctx
             try:
-                result = self.execute(name, params, ctx, readonly)
+                result = self.execute(name, params, ctx, readonly, dryrun)
             finally:
                 with self.lifecycle_lock:
                     self.foreground.pop(id(ctx), None)
@@ -695,7 +723,9 @@ class Engine:
             timeout = req.get("timeout_s", 3600)
             if not 0 < timeout <= 86400:
                 raise Fault("invalid_params", "timeout_s must be within (0,86400].")
-            return self.submit("workflow", lambda ctx: self.workflow(ctx, steps, timeout))
+            return self.submit(
+                "workflow", lambda ctx: self.workflow(ctx, steps, timeout, req["dryrun"])
+            )
         if op == "job":
             ref = req.get("job_id", "")
             if req.get("cancel", False):
@@ -703,6 +733,8 @@ class Engine:
                     raise Fault("invalid_params", "Cancellation needs a job_id.")
                 if readonly:
                     raise Fault("permission_required", "Read-only access cannot cancel jobs.")
+                if self.dryrun or req["dryrun"]:
+                    return {"status": "dry_run", "delivered": False, "job_id": ref}
                 with self.lifecycle_lock:
                     ctx = self.contexts.get(ref)
                     if ctx:

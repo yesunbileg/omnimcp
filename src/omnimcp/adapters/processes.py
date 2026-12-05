@@ -9,6 +9,7 @@ import pty
 import re
 import select
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -16,6 +17,7 @@ from pathlib import Path
 
 import psutil
 
+from omnimcp.core.output import MAX_BYTES, OutputBudget
 from omnimcp.core.registry import Fault
 from omnimcp.core.state import new_id
 
@@ -104,7 +106,9 @@ class Processes:
         """Start a persistent user PTY; it survives MCP disconnection, not worker restart."""
         check_command(argv)
         master, slave = pty.openpty()
+        artifact = None
         try:
+            artifact, path = ctx.store.reserve_output("pty-output", MAX_BYTES)
             proc = subprocess.Popen(
                 [sys.executable, "-m", "omnimcp.core.pty_child", *argv],
                 cwd=str(Path(cwd).expanduser()) if cwd else None,
@@ -115,16 +119,19 @@ class Processes:
             )
         except BaseException:
             os.close(master)
+            if artifact is not None:
+                ctx.store.finish_output(artifact, discard=True)
             raise
         finally:
             os.close(slave)
         ref = new_id("t")
-        artifact, path = ctx.store.artifact_path("pty-output")
+        budget = OutputBudget()
         value = {
             "proc": proc,
             "master": master,
             "output": artifact,
-            "path": path,
+            "budget": budget,
+            "tail": b"",
             "lock": threading.Lock(),
             "closed": False,
         }
@@ -140,7 +147,10 @@ class Processes:
                             data = os.read(master, 65536)
                             if not data:
                                 break
-                            stream.write(data)
+                            value["tail"] = (value["tail"] + data)[-512:]
+                            retained = budget.take(data)
+                            if retained:
+                                stream.write(retained)
                         elif proc.poll() is not None:
                             break
                 except OSError as exc:
@@ -152,9 +162,11 @@ class Processes:
                         with contextlib.suppress(OSError):
                             os.close(master)
                     proc.wait()
-                    ctx.store.event(
-                        "pty", {"ref": ref, "status": "exited", "exit_code": proc.returncode}
-                    )
+            with contextlib.suppress(sqlite3.ProgrammingError):  # worker may already be closing
+                ctx.store.finish_output(artifact)
+                ctx.store.event(
+                    "pty", {"ref": ref, "status": "exited", "exit_code": proc.returncode}
+                )
 
         value["thread"] = threading.Thread(target=drain, daemon=True)
         value["thread"].start()
@@ -169,7 +181,8 @@ class Processes:
             "state": "running" if code is None else "exited",
             "exit_code": code,
             "output": terminal["output"],
-            "bytes": terminal["path"].stat().st_size,
+            "bytes": terminal["budget"].captured_bytes,
+            "truncated": terminal["budget"].truncated,
         }
 
     def write(self, ctx, ref: str, text: str) -> dict:
@@ -177,17 +190,15 @@ class Processes:
         terminal = self.terminal(ref)
         if len(text.encode()) > 8192:
             raise Fault("invalid_params", "PTY input is limited to 8192 bytes per call.")
-        with terminal["path"].open("rb") as stream:
-            stream.seek(max(0, terminal["path"].stat().st_size - 512))
-            tail = stream.read().decode("utf-8", "replace")
-        if re.search(r"(password|passphrase|pin)\s*[^\n]*[:?]\s*$", tail, re.I):
-            raise Fault(
-                "permission_required",
-                "Secret prompt detected. Use a graphical authentication flow.",
-            )
         with terminal["lock"]:
             if terminal["closed"] or terminal["proc"].poll() is not None:
                 raise Fault("stale_reference", "PTY has exited.")
+            tail = terminal["tail"].decode("utf-8", "replace")
+            if re.search(r"(password|passphrase|pin)\s*[^\n]*[:?]\s*$", tail, re.I):
+                raise Fault(
+                    "permission_required",
+                    "Secret prompt detected. Use a graphical authentication flow.",
+                )
             os.write(terminal["master"], text.encode())
         return {"status": "ok", "bytes_written": len(text.encode())}
 
@@ -254,7 +265,7 @@ def register(r):
         command,
         resources=lambda p: ("command:" + p["resource"],) if p["resource"] else (),
         verification=(
-            "Exit status and full output artifact; caller supplies application verification."
+            "Exit status and retained output artifact; check truncated and verify the effect."
         ),
     )
     r.add(

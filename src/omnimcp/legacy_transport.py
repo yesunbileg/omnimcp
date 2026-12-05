@@ -17,6 +17,16 @@ def build_app(desktop) -> Any:
         instructions += (
             "\nUse opencode to delegate an explicit subagent task in a project directory. "
             "No desktop snapshot is needed. Poll its job_id for completion and verify effects.\n"
+            'For ChatGPT delegation, use agent(action="list_agents") to find persistent agents; '
+            "reuse their agent_id with send_input. Only call spawn_agent for genuinely new "
+            "agents; wait_agent reads a job without resubmission. "
+            "For five parallel agents use five direct spawn_agent calls with "
+            "distinct names and stable request_id, wait_s=0; do NOT embed a large "
+            "multi-agent script in a terminal argument. status_agents reads compact "
+            "local counts; wait_any(job_ids=[...]) and wait_all(job_ids=[...]) "
+            "observe up to 20 jobs without resubmitting. Preserve the exact job_id "
+            "and independently verify any reported success. "
+            "Unknown remote outcomes must never be auto-retried.\n"
         )
     app = FastMCP(__app_name__, instructions=instructions)
     app._mcp_server.version = desktop.__version__
@@ -39,7 +49,27 @@ def build_app(desktop) -> Any:
             ),
         )(tool)
     if not readonly:
+        from omnimcp.chatgpt_agent import agent, chatgpt_agent
         from omnimcp.opencode import opencode
+
+        app.tool(
+            structured_output=False,
+            annotations=ToolAnnotations(
+                title="ChatGPT Project agent",
+                readOnlyHint=False,
+                destructiveHint=True,
+                openWorldHint=True,
+            ),
+        )(chatgpt_agent)
+        app.tool(
+            structured_output=False,
+            annotations=ToolAnnotations(
+                title="ChatGPT Project agent (send and wait)",
+                readOnlyHint=False,
+                destructiveHint=True,
+                openWorldHint=True,
+            ),
+        )(agent)
 
         app.tool(
             structured_output=False,

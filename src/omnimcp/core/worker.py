@@ -46,6 +46,16 @@ async def serve():
     engine = Engine(registry, store)
     store.recover_processes()
     store.recover()
+    if (store.root / "chatgpt.sqlite3").exists():
+        from omnimcp.chatgpt_sessions import controller
+
+        from .execution import Context
+        from .registry import Fault
+
+        try:
+            controller(Context(store, engine=engine))
+        except (Fault, OSError, ValueError):
+            store.event("chatgpt", {"status": "report_setup_failed"})
     path = socket_path()
     path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
     if path.parent.stat().st_uid != os.getuid():
@@ -83,7 +93,9 @@ async def serve():
                     request = json.loads(raw)
                     if not isinstance(request, dict):
                         raise ValueError("Request must be an object.")
-                    if request == {"op": "worker_stop_all"}:
+                    if request == {"op": "worker_ping"}:
+                        response = {"status": "ok"}
+                    elif request == {"op": "worker_stop_all"}:
                         # Dedicated thread: foreground RPCs can saturate the default executor.
                         future = loop.create_future()
 

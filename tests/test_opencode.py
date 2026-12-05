@@ -26,6 +26,8 @@ def engine(tmp_path, monkeypatch):
         '    print(json.dumps({"type":"error", "error":{"message":"bad model"}}))\n'
         'elif prompt == "empty":\n'
         "    pass\n"
+        'elif prompt == "large":\n'
+        '    print(json.dumps({"type":"text", "part":{"text":"x" * 200000}}))\n'
         "else:\n"
         '    print("diagnostic " + "x" * 10000)\n'
         '    print(json.dumps({"type":"text", "sessionID":"ses_fixture",\n'
@@ -92,6 +94,13 @@ def test_real_child_literal_prompt_flags_and_full_stream(engine, tmp_path):
     assert not (tmp_path / "nope").exists()
     assert engine.store.read(result["answer_artifact"])["data"] == result["answer"]
     assert result["bytes"] > 10000  # answer after ctx.run's 8192-byte preview
+
+
+def test_large_json_event_stream_returns_output_limit(engine, tmp_path):
+    result = run(engine, tmp_path, prompt="large")
+    assert result["status"] == "output_limit" and result["truncated"]
+    assert result["bytes"] == 100_000 and result["exit_code"] == 0
+    assert engine.store.read(result["output"])["size"] == 100_000
 
 
 @pytest.mark.parametrize(

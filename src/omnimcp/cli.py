@@ -152,20 +152,15 @@ CHECKS = (
 
 
 def doctor() -> int:
-    failures = 0
-    for name, check in CHECKS:
-        try:
-            ok, detail = check()
-        except Exception as exc:  # a check must never crash the report
-            ok, detail = False, f"unexpected: {exc}"
-        mark = "[ok]  " if ok else "[FAIL]"
-        print(f"{mark} {name:12s} {detail}")
-        failures += 0 if ok else 1
-    if failures:
-        print(f"\n{failures} check(s) failed. See docs/help.md for troubleshooting.")
-        return 1
-    print("\nAll checks passed. OmniMCP is ready.")
-    return 0
+    from omnimcp.health import DEPENDENCIES, collect, report
+
+    return report(collect((*CHECKS, *DEPENDENCIES)))
+
+
+def doctor_quick() -> int:
+    from omnimcp.health import quick_checks, report
+
+    return report(quick_checks())
 
 
 # --- stop (emergency) -------------------------------------------------------
@@ -700,6 +695,8 @@ wait-for are accepted spellings. Exit: 0 ok, 1 error, 2 usage, 3 refused,
 For the owner:
   codex-usage    native account quota %, reset times; --timezone IANA --timeout-s N
   doctor         diagnose dependencies, session, protocols; exit 0 if green
+                 --quick checks Hyprland, worker, SQLite and browser readiness
+  config migrate preserve the legacy browser.json for rollback
   stop           emergency stop: signal a running server to shut down safely
                  (bind it: bind = SUPER SHIFT, BackSpace, exec, OmniMCP stop)
   journal        read back what an agent did (needs OMNIMCP_JOURNAL);
@@ -708,29 +705,49 @@ For the owner:
                  prints the plan and stops unless --execute is given
   skill          path | install [--agent NAME] [--copy] | uninstall
   serve          the MCP stdio server, explicitly
+                 --profile legacy|compact|gateway
+                 --socket PATH --state-dir PATH --browser-command JSON
+                 --browser-debug-endpoint URL
   --version
 """
 
 
 def main() -> None:
-    argv = sys.argv[1:]
+    from omnimcp.config import apply_cli_options
+
+    argv = apply_cli_options(sys.argv[1:])
     if argv and argv[0] == "codex-usage":
         from omnimcp.codex_usage import main as usage_main
 
         sys.exit(usage_main(argv[1:]))
-    from omnimcp import core_cli
+    if argv == ["doctor", "--quick"]:
+        sys.exit(doctor_quick())
 
-    if argv and argv[0] in core_cli.OPS | {"worker"}:
+    core_commands = {
+        "discover",
+        "observe",
+        "act",
+        "workflow",
+        "job",
+        "events",
+        "artifact",
+        "worker",
+    }
+    if argv and argv[0] in core_commands:
+        from omnimcp import core_cli
+
         sys.exit(core_cli.main(argv))
-    if "--profile" in argv:
-        profile_parser = argparse.ArgumentParser(prog="OmniMCP")
-        profile_parser.add_argument("serve", nargs="?", choices=["serve"])
-        profile_parser.add_argument("--profile", choices=["legacy", "compact"], required=True)
-        profile = profile_parser.parse_args(argv).profile
-        os.environ["OMNIMCP_PROFILE"] = profile
-        from omnimcp.server import main as profile_main
+    if argv and argv[0] == "config":
+        from omnimcp.config import backup_browser_config
 
-        profile_main()
+        parser = argparse.ArgumentParser(prog="omnimcp config")
+        parser.add_argument("operation", choices=["migrate"])
+        parser.parse_args(argv[1:])
+        try:
+            backup = backup_browser_config()
+        except OSError as exc:
+            sys.exit(f"OmniMCP: {exc}")
+        print(f"Saved {backup}" if backup else "No new browser backup needed.")
         return
     if not argv:
         from omnimcp.server import main as server_main

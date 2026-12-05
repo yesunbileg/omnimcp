@@ -13,8 +13,6 @@ from omnimcp.core.client import rpc
 from omnimcp.core.execution import flag
 from omnimcp.core.state import encode
 
-OPS = {"discover", "observe", "act", "workflow", "job", "events", "artifact"}
-
 
 def worker(argv):
     parser = argparse.ArgumentParser(prog="OmniMCP worker")
@@ -75,6 +73,11 @@ def worker(argv):
         executable = str(Path(sys.executable).absolute()).replace("%", "%%").replace('"', '\\"')
         persisted = ""
         for key in (
+            "XDG_CONFIG_HOME",
+            "OMNIMCP_SOCKET",
+            "OMNIMCP_STATE_DIR",
+            "OMNIMCP_BROWSER_COMMAND",
+            "OMNIMCP_BROWSER_DEBUG_ENDPOINT",
             "OMNIMCP_BACKGROUND",
             "OMNIMCP_READONLY",
             "OMNIMCP_DRYRUN",

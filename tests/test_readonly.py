@@ -16,7 +16,18 @@ OBSERVE = {
     "wait_for",
     "codex_usage",
 }
-ACT = {"pointer", "keyboard", "click_ui", "hypr", "launch", "sequence", "opencode"}
+
+ACT = {
+    "pointer",
+    "keyboard",
+    "click_ui",
+    "hypr",
+    "launch",
+    "sequence",
+    "opencode",
+    "agent",
+    "chatgpt_agent",
+}
 
 
 def _tool_names(module):
@@ -81,7 +92,10 @@ def test_clipboard_is_double_gated(reloaded, monkeypatch):
 
 # every acting tool name, as a word (so "OmniMCP"/"Hyprland" do not match
 # "hypr", and "launchers" does not match "launch")
-_ACT_REF = re.compile(r"\b(pointer|keyboard|click_ui|hypr|launch|sequence|clipboard|opencode)\b")
+_ACT_REF = re.compile(
+    r"\b(pointer|keyboard|click_ui|hypr|launch|sequence|clipboard|opencode|chatgpt_agent)\b"
+    r"|\bagent\s*\("
+)
 
 
 def test_readonly_surface_advertises_no_acting_tools(reloaded):

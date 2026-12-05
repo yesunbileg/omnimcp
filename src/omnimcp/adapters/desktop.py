@@ -5,7 +5,9 @@ from __future__ import annotations
 import contextlib
 import inspect
 import json
+import shlex
 import threading
+from pathlib import Path
 from typing import Any, get_type_hints
 
 from omnimcp.core.registry import Fault
@@ -216,6 +218,51 @@ def register(r):
 
     for name, (fn, readonly) in mapping.items():
         bind(name, fn, readonly)
+
+    def open_folder(ctx, path: str, background: bool | None = None):
+        """Open a local folder in a new Thunar window and report its observed workspace."""
+        folder = Path(path).expanduser()
+        if not folder.is_absolute() or not folder.is_dir():
+            raise Fault("invalid_params", "Provide the absolute or home-relative path to a folder.")
+        folder = folder.resolve()
+        command = shlex.join(("thunar", "--window", "--", folder.as_uri()))
+
+        def is_thunar(window):
+            return window.get("class", "").casefold() in {"thunar", "org.xfce.thunar"}
+
+        with guard:
+            launched = server._launch(command, background=background, match=is_thunar)
+            if isinstance(launched, str):
+                return {
+                    "status": "dry_run" if server.journal.dry_run() else "verification_failed",
+                    "verified": False,
+                    "path": str(folder),
+                    "message": launched,
+                }
+            window = server._client_by_address(launched["address"])
+            workspace = (
+                server.hyprctl.workspace_ref(window.get("workspace"))
+                if window and is_thunar(window)
+                else None
+            )
+            verified = workspace is not None
+            return {
+                **launched,
+                "status": "ok" if verified else "verification_failed",
+                "verified": verified,
+                "path": str(folder),
+                "workspace": workspace,
+            }
+
+    r.add(
+        "desktop.open_folder",
+        open_folder,
+        resources=("desktop-seat",),
+        available=selected_session,
+        dependencies=("thunar",),
+        verification="Read the newly opened Thunar window and its workspace from Hyprland.",
+        example={"path": "~/Downloads"},
+    )
 
     def focus(ctx, window: str):
         """Focus an observed compact window reference and verify activewindow immediately."""

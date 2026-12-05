@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
 import signal
@@ -14,18 +15,20 @@ from pathlib import Path
 
 import psutil
 
+from omnimcp.config import state_dir as state_dir
+
 from .registry import Fault
 
 BUDGET = 16 * 1024
 TERM_GRACE = 0.5
 KILL_VERIFY_GRACE = 1.0
-
-
-def state_dir() -> Path:
-    return Path(
-        os.environ.get("OMNIMCP_STATE_DIR")
-        or Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "omnimcp"
-    )
+DIAGNOSTIC_BUDGET = 64 * 1024 * 1024
+PREVIEW_FIELDS = (
+    ("text", "output", "command-output", 8192),
+    ("answer", "answer_artifact", "opencode-answer", 8192),
+    ("preview", "artifact", "application/json", 2048),
+)
+PREVIEW_MARKER = {"$omnimcp_diagnostic_preview": True}
 
 
 def encode(value) -> str:
@@ -34,6 +37,14 @@ def encode(value) -> str:
 
 def new_id(prefix: str) -> str:
     return prefix + uuid.uuid4().hex[:16]
+
+
+def workflow_interruption(progress: dict | None) -> dict:
+    current = progress or {}
+    return {
+        "stopped_at": current.get("step"),
+        "completed_steps": current.get("completed_steps", []),
+    }
 
 
 class Store:
@@ -46,6 +57,9 @@ class Store:
         self.lock = threading.RLock()
         self.process_locks = {}
         self.process_results = {}
+        self.output_scope = threading.local()
+        self.held_outputs = set()
+        self.closed = False
         self.db = sqlite3.connect(self.root / "state.sqlite3", check_same_thread=False)
         os.chmod(self.root / "state.sqlite3", 0o600)
         self.db.row_factory = sqlite3.Row
@@ -59,6 +73,9 @@ class Store:
                 cursor INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, kind TEXT, data TEXT);
             CREATE TABLE IF NOT EXISTS artifacts (
                 id TEXT PRIMARY KEY, path TEXT, kind TEXT, created REAL);
+            CREATE TABLE IF NOT EXISTS diagnostic_output (
+                id TEXT PRIMARY KEY, bytes INTEGER NOT NULL, active INTEGER NOT NULL,
+                job_id TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS auth_blocks (key TEXT PRIMARY KEY, status TEXT);
             CREATE TABLE IF NOT EXISTS processes (
                 id TEXT PRIMARY KEY, job_id TEXT, pid INTEGER, pgid INTEGER,
@@ -87,7 +104,9 @@ class Store:
         self.db.commit()
 
     def close(self):
-        self.db.close()
+        with self.lock:
+            self.db.close()
+            self.closed = True
 
     def event(self, kind: str, data: dict):
         with self.lock:
@@ -126,6 +145,12 @@ class Store:
 
     def update_job(self, ref: str, status: str, result=None, progress=None):
         with self.lock:
+            if progress is not None and "step" not in progress:
+                row = self.db.execute(
+                    "SELECT progress FROM jobs WHERE id=? AND action='workflow'", (ref,)
+                ).fetchone()
+                if row and row["progress"]:
+                    progress = {**json.loads(row["progress"]), **progress}
             cursor = self.db.execute(
                 "UPDATE jobs SET status=?, updated=?, result=COALESCE(?,result), "
                 "progress=COALESCE(?,progress) WHERE id=? "
@@ -133,7 +158,7 @@ class Store:
                 (
                     status,
                     time.time(),
-                    encode(result) if result is not None else None,
+                    encode(self._job_previews(result)) if result is not None else None,
                     encode(progress) if progress is not None else None,
                     ref,
                 ),
@@ -156,7 +181,9 @@ class Store:
         out = [
             {
                 **dict(r),
-                "result": json.loads(r["result"]) if r["result"] else None,
+                "result": self._job_previews(json.loads(r["result"]), restore=True)
+                if r["result"]
+                else None,
                 "progress": json.loads(r["progress"]) if r["progress"] else None,
             }
             for r in rows
@@ -165,17 +192,57 @@ class Store:
             out[0] if ref else {"items": out, "next": offset + limit if len(out) == limit else None}
         )
 
+    def _job_previews(self, value, *, restore=False):
+        """Keep diagnostic bytes in the eviction-managed files instead of duplicating them."""
+        if isinstance(value, list):
+            return [self._job_previews(item, restore=restore) for item in value]
+        if not isinstance(value, dict):
+            return value
+        result = {key: self._job_previews(item, restore=restore) for key, item in value.items()}
+        for key, ref_key, kind, length in PREVIEW_FIELDS:
+            ref = result.get(ref_key)
+            if not isinstance(ref, str):
+                continue
+            if restore and result.get(key) == PREVIEW_MARKER:
+                try:
+                    result[key] = self.read(ref, length=length)["data"]
+                except Fault as exc:
+                    if exc.code != "expired_artifact":
+                        raise
+                    result[key] = ""
+                    result.setdefault("expired_previews", []).append(key)
+            elif not restore and isinstance(result.get(key), str):
+                diagnostic = self.db.execute(
+                    "SELECT 1 FROM diagnostic_output d JOIN artifacts a ON a.id=d.id "
+                    "WHERE d.id=? AND a.kind=?",
+                    (ref, kind),
+                ).fetchone()
+                if diagnostic:
+                    result[key] = PREVIEW_MARKER
+        return result
+
     def recover(self):
         with self.lock:
+            # Only the worker holding the state lock may settle interrupted captures.
+            for row in self.db.execute("SELECT id FROM diagnostic_output WHERE active").fetchall():
+                self.finish_output(row["id"])
             rows = self.db.execute(
-                "SELECT id FROM jobs WHERE status IN ('queued','running')"
+                "SELECT id,action,progress FROM jobs WHERE status IN ('queued','running')"
             ).fetchall()
+            chatgpt_actions = {"chatgpt.send", "chatgpt.read"}
+            durable = set()
+            if any(row["action"] in chatgpt_actions for row in rows):
+                from omnimcp.chatgpt_private import durable_turn_jobs
+
+                durable = durable_turn_jobs(self.root)
             for row in rows:
-                self.update_job(
-                    row["id"],
-                    "interrupted",
-                    {"status": "interrupted", "message": "Worker stopped; not replayed."},
-                )
+                if row["action"] in chatgpt_actions and row["id"] in durable:
+                    continue  # Sessions owns restart and never replays attempted POSTs.
+                result = {"status": "interrupted", "message": "Worker stopped; not replayed."}
+                if row["action"] == "workflow":
+                    progress = json.loads(row["progress"]) if row["progress"] else None
+                    result.update(workflow_interruption(progress))
+                self.update_job(row["id"], "interrupted", result)
 
     def track_process(self, job_id: str, pid: int, pgid: int, create_time: float):
         """Persist a process identity independently of the lifetime of its job."""
@@ -351,7 +418,7 @@ class Store:
         return result
 
     def recover_processes(self):
-        """Stop only saved process groups whose leader identity still matches."""
+        """Stop saved process groups whose leader identity still matches, even for terminal jobs."""
         if self.root.stat().st_uid != os.getuid():
             return
         with self.lock:
@@ -383,6 +450,74 @@ class Store:
         path.write_bytes(data)
         return ref
 
+    @contextlib.contextmanager
+    def hold_outputs(self):
+        """Keep foreground outputs available until their action finishes reading them."""
+        previous = getattr(self.output_scope, "refs", None)
+        refs = self.output_scope.refs = set()
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.held_outputs.difference_update(refs)
+            self.output_scope.refs = previous
+
+    def reserve_output(self, kind: str, size: int, job_id: str = "") -> tuple[str, Path]:
+        """Reserve output space; retain existing artifacts until operator cleanup."""
+        if not 0 <= size <= DIAGNOSTIC_BUDGET:
+            raise Fault("output_limit", "Output exceeds the total diagnostic storage budget.")
+        with self.lock:
+            for row in self.db.execute(
+                "SELECT d.id FROM diagnostic_output d WHERE NOT d.active"
+            ).fetchall():
+                if not (self.artifacts / row["id"]).exists():
+                    self.db.execute("DELETE FROM diagnostic_output WHERE id=?", (row["id"],))
+            self.db.commit()
+            used = self.db.execute(
+                "SELECT COALESCE(SUM(bytes), 0) FROM diagnostic_output"
+            ).fetchone()[0]
+            if used + size > DIAGNOSTIC_BUDGET:
+                raise Fault(
+                    "output_limit",
+                    "Diagnostic storage budget reached; stop the worker and run "
+                    "OmniMCP worker prune --apply.",
+                )
+            ref, path = self.artifact_path(kind)
+            self.db.execute("INSERT INTO diagnostic_output VALUES(?,?,1,?)", (ref, size, job_id))
+            self.db.commit()
+            if (refs := getattr(self.output_scope, "refs", None)) is not None:
+                refs.add(ref)
+                self.held_outputs.add(ref)
+            return ref, path
+
+    def finish_output(self, ref: str, *, discard: bool = False):
+        with self.lock:
+            if self.closed:
+                return
+            path = self.path(ref)
+            if discard:
+                path.unlink(missing_ok=True)
+            try:
+                size = path.stat().st_size
+            except FileNotFoundError:
+                self.db.execute("DELETE FROM diagnostic_output WHERE id=?", (ref,))
+            else:
+                self.db.execute(
+                    "UPDATE diagnostic_output SET bytes=?,active=0 WHERE id=?", (size, ref)
+                )
+            self.db.commit()
+
+    def put_output(self, data: bytes, kind: str, job_id: str = "") -> str:
+        with self.lock:
+            ref, path = self.reserve_output(kind, len(data), job_id)
+            try:
+                path.write_bytes(data)
+            except OSError:
+                self.finish_output(ref, discard=True)
+                raise
+            self.finish_output(ref)
+            return ref
+
     def path(self, ref: str) -> Path:
         with self.lock:
             row = self.db.execute("SELECT path FROM artifacts WHERE id=?", (ref,)).fetchone()
@@ -391,13 +526,15 @@ class Store:
         return Path(row["path"])
 
     def read(self, ref: str, offset: int = 0, length: int = 8192, binary: bool = False):
-        path = self.path(ref)
-        if not path.exists():
-            raise Fault("expired_artifact", "Artifact was removed or expired.")
-        with path.open("rb") as stream:
+        with self.lock:
+            try:
+                stream = self.path(ref).open("rb")
+            except FileNotFoundError as exc:
+                raise Fault("expired_artifact", "Artifact was removed or expired.") from exc
+        with stream:
             stream.seek(offset)
             data = stream.read(length)
-        size = path.stat().st_size
+            size = os.fstat(stream.fileno()).st_size
         return {
             "artifact": ref,
             "offset": offset,
@@ -407,17 +544,30 @@ class Store:
             "data": base64.b64encode(data).decode() if binary else data.decode("utf-8", "replace"),
         }
 
-    def bound(self, result):
+    def bound(self, result, job_id: str = ""):
         raw = encode(result).encode()
         if len(raw) <= BUDGET:
             return result
-        return {
-            "status": result.get("status", "ok") if isinstance(result, dict) else "ok",
-            "artifact": self.put(raw, "application/json"),
+        source = result if isinstance(result, dict) else {}
+        summary = {
+            "status": source.get("status", "ok"),
             "bytes": len(raw),
             "preview": raw[:2048].decode("utf-8", "replace"),
             "complete": False,
         }
+        keys = ("id", "job_id", "action", "stopped_at", "completed_steps", "truncated", "output")
+        for key in keys:
+            if key in source:
+                candidate = {**summary, key: source[key]}
+                if len(encode(candidate).encode()) <= BUDGET - 160:
+                    summary = candidate
+        try:
+            summary["artifact"] = self.put_output(raw, "application/json", job_id)
+        except Fault as exc:
+            if exc.code != "output_limit":
+                raise
+            summary["artifact_status"] = "output_limit"
+        return summary
 
     def auth_block(self, key: str, status: str = "", clear: bool = False) -> str | None:
         with self.lock:

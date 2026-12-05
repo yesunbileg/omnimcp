@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import shutil
@@ -10,6 +9,7 @@ from pathlib import Path
 from typing import Literal
 
 from omnimcp.core.execution import require_ok
+from omnimcp.core.output import complete_json
 from omnimcp.core.registry import Fault
 
 
@@ -166,7 +166,7 @@ def storage(ctx) -> dict:
             ]
         )
     )
-    return {"status": "ok", **json.loads(ctx.store.path(result["output"]).read_bytes())}
+    return {"status": "ok", **complete_json(ctx, result, what="block device inventory")}
 
 
 def mount(ctx, device: str, operation: Literal["mount", "unmount"] = "mount") -> dict:

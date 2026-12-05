@@ -1,6 +1,10 @@
 """Verify semantic effects rather than trusting successful command exits."""
 
+import json
+import sys
 from types import SimpleNamespace
+
+import pytest
 
 from omnimcp.adapters import native, system
 
@@ -66,3 +70,26 @@ def test_browser_maps_ref_using_negotiated_backend_schema():
     assert old["ref"] == "e3" and "target" not in old
     assert new["target"] == "e3" and "ref" not in new
     assert params["ref"] == "e3"
+
+
+@pytest.mark.parametrize("flag", ["--executable-path", "--executable-path="])
+def test_browser_availability_reports_missing_chromium(tmp_path, monkeypatch, flag):
+    from omnimcp.adapters.browser import Browser
+
+    path = str(tmp_path / "chromium")
+    args = [flag + path] if flag.endswith("=") else [flag, path]
+    monkeypatch.setenv("OMNIMCP_BROWSER_COMMAND", json.dumps([sys.executable, *args]))
+    result = Browser().availability()
+    assert result["status"] == "missing_dependency"
+    assert path in result["dependencies"]
+
+
+def test_browser_availability_reports_invalid_config(tmp_path, monkeypatch):
+    from omnimcp.adapters.browser import Browser
+
+    config_dir = tmp_path / "omnimcp"
+    config_dir.mkdir()
+    (config_dir / "browser.json").write_text("{}")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.delenv("OMNIMCP_BROWSER_COMMAND", raising=False)
+    assert Browser().availability()["status"] == "unsupported"

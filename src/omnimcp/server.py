@@ -180,7 +180,14 @@ def desktop() -> dict[str, Any]:
     click into. A listed layer is one the compositor tracks, not one you
     can see: it may be transparent or dormant, so screenshot when
     visibility matters. Call first; act on the addresses it returns."""
-    snap = hyprctl.snapshot()
+    signature = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    try:
+        snap = hyprctl.snapshot()
+    except hyprctl.HyprctlError:
+        session.ensure_session_env()
+        if signature == os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+            raise
+        snap = hyprctl.snapshot()
     # under OMNIMCP_STRICT a seat that moved without OmniMCP blocks every
     # acting tool until the agent re-observes; this read IS that
     # re-observation, so it re-arms the guard (as its error advises)

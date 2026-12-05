@@ -683,8 +683,8 @@ def modmask_to_names(mask: int) -> list[str]:
 
 
 # A Lua config binds a closure rather than a named dispatcher, and Hyprland
-# reports every one of them as the pseudo-dispatcher `__lua` with a Lua
-# registry index for an argument. That index means nothing outside the
+# reports them as `__lua` (0.56), or HL.Dispatcher(...) / function: 0x...
+# (0.57), with a Lua registry index for an argument. That index means nothing outside the
 # compositor and there is no IPC route that calls the closure, so parse_binds
 # reports the fact instead of the number: the combo and the description still
 # say what the owner's workflow IS, which is most of what `binds` is for.
@@ -718,7 +718,7 @@ def parse_binds(raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
         combo = "+".join([*modmask_to_names(int(b.get("modmask", 0))), key])
         action = b.get("dispatcher", "")
         entry: dict[str, Any] = {"combo": combo}
-        if action == _LUA_HANDLER:
+        if action == _LUA_HANDLER or action.startswith(("HL.Dispatcher(", "function: 0x")):
             entry["action"] = LUA_BIND
         else:
             entry["action"] = action

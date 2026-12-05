@@ -152,3 +152,11 @@ def test_parse_binds_keeps_scroll_binds():
     assert hyprctl.parse_binds(scroll) == [
         {"combo": "SUPER+mouse_down", "action": "workspace", "arg": "e+1"}
     ]
+
+
+@pytest.mark.parametrize("dispatcher", ["HL.Dispatcher(exec_cmd)", "function: 0x5588de9d6f80"])
+def test_057_lua_bind_does_not_expose_registry_index_as_action_argument(dispatcher):
+    raw = [{**LUA_RAW[0], "dispatcher": dispatcher, "arg": "37"}]
+    assert hyprctl.parse_binds(raw) == [
+        {"combo": "SUPER+Q", "action": "lua", "description": "open terminal"},
+    ]

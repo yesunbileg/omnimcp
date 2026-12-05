@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import inspect
 import json
-import os
 import threading
 from typing import Any, get_type_hints
 
@@ -18,10 +17,10 @@ def selected_session():
     from omnimcp import session
 
     try:
-        session.ensure_session_env()
+        signature = session.ensure_session_env()
     except RuntimeError as exc:
         return {"status": "unsupported", "reason": str(exc)}
-    if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+    if not signature:
         return {"status": "unsupported", "reason": "Select a live Hyprland session explicitly."}
     return {"status": "available"}
 
